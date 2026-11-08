@@ -173,4 +173,12 @@ cython_debug/
 # PyPI configuration file
 .pypirc
 
+# Tracker runtime data and automatically generated configuration (independent for each deployment environment)
 tracker_state.json
+tracker_state.db
+tracker_state.db-shm
+tracker_state.db-wal
+tracker.toml
+
+# Test scratch directory
+.test_tmp/
