@@ -8,6 +8,7 @@
 import logging
 import os
 import struct
+import sys
 import tomllib
 from typing import Any, Final
 
@@ -437,6 +438,19 @@ COMPACT_TRUTHY: frozenset[bytes] = frozenset({b"1", b"true", b"yes", b"on"})
 # ---------------------------------------------------------------------------
 # 日志
 # ---------------------------------------------------------------------------
+# Windows 控制台默认编码常为 GBK/CP936，会让中文日志显示为乱码。
+# 这里主动把标准输出/错误流切换为 UTF-8；不支持 reconfigure 的流
+# （如被重定向到非文本对象）直接跳过，不影响其他平台。
+def _force_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+_force_utf8_streams()
+
 logging.basicConfig(
     level=_env_log_level("LOG_LEVEL", "INFO"),
     format="%(asctime)s - %(levelname)s - %(message)s",

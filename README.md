@@ -4,10 +4,17 @@
 
 ## 目录
 
+- [项目结构](#项目结构)
 - [环境需求](#环境需求)
 - [快速开始](#快速开始)
-  - [1. 安装依赖](#1-安装依赖)
-  - [2. 启动服务](#2-启动服务)
+  - [1. 获取代码](#1-获取代码)
+  - [2. 安装依赖](#2-安装依赖)
+  - [3. 启动服务](#3-启动服务)
+  - [4. 自检](#4-自检)
+- [Windows 运行说明](#windows-运行说明)
+  - [中文日志乱码](#中文日志乱码)
+  - [其他差异](#其他差异)
+- [从旧版单文件布局升级](#从旧版单文件布局升级)
 - [详细部署教程](#详细部署教程)
   - [方式一：直接运行](#方式一直接运行)
     - [步骤 1：准备目录](#步骤-1准备目录)
@@ -31,6 +38,8 @@
     - [Nginx 配置示例](#nginx-配置示例)
     - [重要说明](#重要说明)
 - [配置详解](#配置详解)
+  - [TOML 配置文件](#toml-配置文件)
+    - [配置文件查找顺序](#配置文件查找顺序)
   - [监听地址与端口](#监听地址与端口)
   - [日志配置](#日志配置)
   - [时间间隔配置](#时间间隔配置)
@@ -62,38 +71,147 @@
   - [BEP 15 兼容细节](#bep-15-兼容细节)
 - [注意事项](#注意事项)
 
+## 项目结构
+
+本项目由多个模块组成，**部署时必须复制全部 `.py` 文件，只复制 `tracker.py` 无法启动**。
+
+| 文件 | 职责 |
+|------|------|
+| `tracker.py` | 入口（依赖预检、导出 `Tracker` / `create_app` / `MetricsCollector` / `main`） |
+| `config.py` | 配置加载（TOML + 环境变量）、常量、日志、首次启动自动生成 `tracker.toml` |
+| `utils.py` | 工具函数（hex 转换、IP 归一化、百分号解码、JSON、日志节流） |
+| `models.py` | 数据模型（`Peer`、`TorrentInfo`、TypedDict） |
+| `metrics.py` | Prometheus 风格指标收集器（不依赖 `prometheus_client`） |
+| `storage.py` | SQLite 持久层（WAL + Write-Behind 异步批量落库） |
+| `core.py` | Tracker 核心（announce / scrape / 清理 / 快照） |
+| `http_api.py` | HTTP 路由、HTTP 速率限制、响应编码、应用工厂 |
+| `udp.py` | UDP Tracker 协议（BEP 15）与双栈 Socket 启动 |
+| `runtime.py` | 信号处理、后台循环、主入口 |
+| `add_torrent_info.py` | 独立辅助工具：解析 `.torrent` 并上报元数据（非服务运行所需） |
+| `requirements.txt` | 依赖清单 |
+
+模块间为普通同目录导入，`tracker.py` 启动时会把自身所在目录加入 `sys.path`，因此**在任意工作目录下都能运行**。
+
+---
+
 ## 环境需求
 
 | 项目 | 要求 |
 |------|------|
-| Python 版本 | **3.11 及以上**（使用 `asyncio.TaskGroup`、`tomllib`） |
-| 操作系统 | Linux（推荐）、macOS、Windows（部分功能有限制） |
-| 依赖包 | `bencodepy`、`orjson`、`aiohttp` |
-| 配置文件 | 可选：`tracker.toml`（与 `tracker.py` 同目录） |
+| Python 版本 | **3.11 及以上**（使用 `asyncio.TaskGroup`、`except*`、`tomllib`、`typing.Self`） |
+| 操作系统 | Linux（推荐）、macOS、Windows（见下方 [Windows 运行说明](#windows-运行说明)） |
+| 依赖包 | `bencodepy`、`orjson`、`aiohttp`（见 `requirements.txt`） |
+| 配置文件 | 可选：`tracker.toml`（见 [配置文件查找顺序](#配置文件查找顺序)） |
 | 网络 | 需要开放 TCP 和 UDP 对应端口（默认 6969） |
+
+> **为什么是 3.11 而不是更低？** 代码使用了 `tomllib`（3.11 引入）、`typing.Self`（3.11）、
+> `asyncio.TaskGroup` 与 `except*` 异常组（3.11）。没有使用任何 3.12+ 专属语法，
+> 因此 **3.11 / 3.12 / 3.13 均可运行**。
 
 ---
 
 ## 快速开始
 
-### 1. 安装依赖
+### 1. 获取代码
 
 ```bash
-pip install bencodepy orjson aiohttp
+git clone <本仓库地址> Python-BitTorrent-Tracker
+cd Python-BitTorrent-Tracker
 ```
 
-### 2. 启动服务
+若不用 git，请把**整个项目目录**（所有 `.py` 文件 + `requirements.txt`）下载到同一目录。
+
+### 2. 安装依赖
+
+```bash
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+### 3. 启动服务
 
 ```bash
 python tracker.py
 ```
 
-默认监听 `0.0.0.0:6969`（TCP 和 UDP 同端口），启动后可以访问 `http://your-server-ip:6969/health` 验证服务是否正常运行。
+默认监听 `0.0.0.0:6969`（TCP 和 UDP 同端口）。首次启动会在项目目录自动生成带注释的
+`tracker.toml` 默认配置。
+
+### 4. 自检
+
+```bash
+curl http://127.0.0.1:6969/health     # 期望: {"status":"ok", ...}
+curl http://127.0.0.1:6969/metrics    # 期望: Prometheus 文本格式指标
+```
+
+---
+
+## Windows 运行说明
+
+### 中文日志乱码
+
+Windows 控制台默认编码通常为 GBK，会导致中文日志显示为乱码（如 `δ�ҵ������ļ�`）。
+启用 Python 的 UTF-8 模式即可解决（**推荐**）：
+
+```powershell
+# PowerShell
+$env:PYTHONUTF8 = "1"
+python tracker.py
+```
+
+```cmd
+:: CMD
+set PYTHONUTF8=1
+python tracker.py
+```
+
+也可用 `chcp 65001` 切换控制台代码页，或设置 `PYTHONIOENCODING=utf-8`。
+
+### 其他差异
+
+- **信号处理**：Windows 不支持 `loop.add_signal_handler`，代码会自动回退到
+  `signal.signal`，`Ctrl+C` 可正常优雅退出并落库。
+- **UDP 双栈**：Windows 下 IPv6 双栈套接字行为与 Linux 略有差异，若只监听 IPv4，
+  可在 `tracker.toml` 中将 `TRACKER_IP` 设为 `"0.0.0.0"`（默认值）。
+- **文件占用**：服务退出时会显式关闭 SQLite 连接，避免 `.db` / `.db-wal` 文件被占用
+  导致目录无法删除。
+
+---
+
+## 从旧版单文件布局升级
+
+如果你的部署来自**早期版本**（那时全部代码都在一个 `tracker.py` 里），升级时请特别注意：
+新版已拆分为多个模块，**只替换 `tracker.py` 会启动失败**。
+
+```bash
+# 错误做法：只覆盖 tracker.py
+# python tracker.py
+# ModuleNotFoundError: No module named 'core'
+
+# 正确做法：备份数据后更新整个项目
+cd /opt/bittorrent-tracker
+cp tracker.toml tracker.toml.bak 2>/dev/null || true
+cp -r data data.bak 2>/dev/null || true
+
+git pull            # 或重新下载整个项目覆盖 .py 文件
+pip install -r requirements.txt
+```
+
+升级检查清单：
+
+1. **补齐新模块**：确认 `config.py`、`utils.py`、`models.py`、`metrics.py`、`storage.py`、
+   `core.py`、`http_api.py`、`udp.py`、`runtime.py` 均存在
+2. **数据自动迁移**：若只有旧的 `tracker_state.json`，启动时会自动导入 SQLite，
+   成功后 JSON 会被重命名为 `tracker_state.json.migrated.<时间戳>` 归档
+3. **配置兼容**：旧的环境变量名仍被识别（如 `MIN_INTERVAL`、`PEER_TIMEOUT`、
+   `AUTO_SAVE_INTERVAL`），无需改名；配置项有新增，可参考自动生成的 `tracker.toml`
+4. **启动验证**：`curl http://127.0.0.1:6969/health` 返回 `"status":"ok"`
+5. **数据完整性**：日志中会打印「状态从 ... 加载完毕：种子元数据 N 条，活跃种子 M 个」
 
 ---
 
 ## 详细部署教程
-
 ### 方式一：直接运行
 
 适合测试或小型站点使用。
@@ -105,8 +223,20 @@ python tracker.py
 mkdir -p /opt/bittorrent-tracker
 cd /opt/bittorrent-tracker
 
-# 将 tracker.py 上传到该目录
+# 方式 A：git 克隆后复制整个项目（推荐）
+git clone <本仓库地址> /tmp/pbt
+cp -r /tmp/pbt/. /opt/bittorrent-tracker/
+rm -rf /opt/bittorrent-tracker/.git
+
+# 方式 B：从本地目录上传整个项目（注意结尾的 /. 表示复制目录内容）
+# scp -r /local/path/Python-BitTorrent-Tracker/. user@server:/opt/bittorrent-tracker/
+
+# 确认模块已就位（应看到 core.py、config.py 等）
+ls /opt/bittorrent-tracker/*.py
 ```
+
+> ⚠️ **只复制 `tracker.py` 会导致 `ModuleNotFoundError: No module named 'core'`**，
+> 必须复制全部 `.py` 文件。
 
 #### 步骤 2：安装依赖
 
@@ -114,7 +244,7 @@ cd /opt/bittorrent-tracker
 # 建议使用虚拟环境
 python3.11 -m venv venv
 source venv/bin/activate
-pip install bencodepy orjson aiohttp
+pip install -r requirements.txt
 ```
 
 #### 步骤 3：创建启动脚本
@@ -169,8 +299,9 @@ useradd -r -s /sbin/nologin bt-tracker
 mkdir -p /opt/bittorrent-tracker/data
 chown bt-tracker:bt-tracker /opt/bittorrent-tracker/data
 
-# 将 tracker.py 放到 /opt/bittorrent-tracker/
-cp tracker.py /opt/bittorrent-tracker/
+# 复制整个项目到 /opt/bittorrent-tracker/（必须是全部 .py，而非只有 tracker.py）
+git clone <本仓库地址> /opt/bittorrent-tracker
+rm -rf /opt/bittorrent-tracker/.git
 chown -R bt-tracker:bt-tracker /opt/bittorrent-tracker
 ```
 
@@ -180,7 +311,7 @@ chown -R bt-tracker:bt-tracker /opt/bittorrent-tracker
 cd /opt/bittorrent-tracker
 python3.11 -m venv venv
 source venv/bin/activate
-pip install bencodepy orjson aiohttp
+pip install -r requirements.txt
 chown -R bt-tracker:bt-tracker venv
 ```
 
@@ -317,24 +448,29 @@ journalctl -u bittorrent-tracker -n 100
 
 #### 步骤 1：创建 Dockerfile
 
-在 `tracker.py` 同目录创建 `Dockerfile`：
+在项目根目录（含 `tracker.py`、`core.py` 等全部模块）创建 `Dockerfile`：
 
 ```dockerfile
 FROM python:3.11-slim
 
 WORKDIR /app
 
-# 安装依赖
-RUN pip install --no-cache-dir bencodepy orjson aiohttp
+# 先复制依赖清单以利用 Docker 层缓存
+COPY requirements.txt .
 
-# 复制代码
-COPY tracker.py .
+# 安装依赖
+RUN pip install --no-cache-dir -r requirements.txt
+
+# 复制全部源码（必须包含所有 .py 模块，不能只复制 tracker.py）
+COPY . .
 
 # 创建数据目录
 RUN mkdir -p /data
 
 # 环境变量默认值
-ENV TRACKER_IP=0.0.0.0 \
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONUTF8=1 \
+    TRACKER_IP=0.0.0.0 \
     TRACKER_PORT=6969 \
     TRACKER_UDP_PORT=6969 \
     TRACKER_DB_FILE=/data/tracker_state.db \
@@ -351,6 +487,18 @@ VOLUME ["/data"]
 
 # 启动命令
 CMD ["python", "tracker.py"]
+```
+
+同时建议在项目根目录新增 `.dockerignore`，避免把本地数据与缓存打进镜像：
+
+```
+.git
+__pycache__/
+*.py[cod]
+venv/
+tracker.toml
+tracker_state.db*
+*.migrated.*
 ```
 
 #### 步骤 2：构建镜像
@@ -501,7 +649,18 @@ BitTorrent 客户端对 HTTPS Tracker 的支持并不统一，**建议 announce 
 
 ### TOML 配置文件
 
-服务启动时会自动查找当前目录或 `tracker.py` 所在目录下的 `tracker.toml` 文件。所有配置项均可在 TOML 中设置，键名与环境变量名一致。示例：
+所有配置项均可在 TOML 中设置，键名与环境变量名一致。示例：
+
+#### 配置文件查找顺序
+
+服务启动时按以下优先级查找 `tracker.toml`，**找到第一个即停止**：
+
+1. 环境变量 `TRACKER_CONFIG` 指定的路径（显式指定，唯一候选）
+2. 当前工作目录下的 `tracker.toml`
+3. 项目目录（`config.py` 所在目录）下的 `tracker.toml`
+
+如果三处都不存在，程序会**自动生成**一份带完整注释的默认 `tracker.toml`，
+按上述顺序在第一个可写位置写入。
 
 ```toml
 # tracker.toml
