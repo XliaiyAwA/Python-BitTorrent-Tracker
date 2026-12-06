@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "rules": [],
+  "overrides": {},
+  "transparent_wrappers": [],
+  "command_tools": [
+    "ops_bash",
+    "fl_bash"
+  ]
+}

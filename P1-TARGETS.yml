@@ -1,0 +1,10 @@
+version: 1
+targets:
+  - id: P1-1
+    desc: "/metrics 渲染新增 tracker_ws_connections gauge 与 websocket 协议计数行"
+    verify: "python -c 'from metrics import MetricsCollector; print(MetricsCollector().render())' 含 tracker_ws_connections"
+    tag: ✅可命令（执行后验证）
+  - id: P1-2
+    desc: "README 增加 WebSocket tracker 章节（ws:// 用法、WebTorrent 示例、新配置项）"
+    verify: "人工阅读"
+    tag: 👁只能看内容

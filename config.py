@@ -76,6 +76,10 @@ TRACKER_MAX_TORRENTS = 1000000
 TRACKER_MAX_NUMWANT = 200
 # 单次 scrape 最多查询的 info_hash 数
 TRACKER_MAX_SCRAPE_HASHES = 74
+# 空 swarm 且无元数据的种子条目在内存+数据库中保留的闲置时长（秒）
+TRACKER_COLD_TORRENT_TIMEOUT = 86400
+# 空 swarm 且无元数据的种子条目在内存中的硬上限（超出后按最久未活动淘汰）
+TRACKER_MAX_COLD_TORRENTS = 500000
 
 # ---- 安全与认证 ----------------------------------------------------------------
 # 管理 API 密钥。留空则禁用所有管理端点（/stats /save_state /shutdown 等）。
@@ -89,6 +93,10 @@ TRACKER_PROTECT_SCRAPE = false
 TRACKER_ALLOW_PRIVATE_IP = true
 # 是否位于反向代理之后（信任 X-Forwarded-For / X-Real-IP 头）
 TRACKER_BEHIND_PROXY = false
+# 反向代理模式下允许信任 XFF/X-Real-IP 的直接对端 CIDR 白名单（逗号分隔）
+TRACKER_TRUSTED_PROXIES = "127.0.0.1,::1"
+# 是否对 /metrics 端点启用 API Key 保护（开启后需 X-API-Key 请求头）
+TRACKER_PROTECT_METRICS = false
 # 是否信任 HTTP announce 的 ip 查询参数（默认关闭，防止伪造他人 IP 污染 swarm）
 TRACKER_ALLOW_IP_PARAM = false
 
@@ -109,6 +117,8 @@ TRACKER_UDP_CONN_CLEANUP_INTERVAL = 30
 TRACKER_MAX_UDP_CONNECTIONS = 100000
 # 单个 UDP 数据包的最大字节数
 TRACKER_MAX_UDP_PACKET_SIZE = 4096
+# UDP 处理任务（信号量外排队）的全局上限，超出后直接丢弃并计数
+TRACKER_UDP_MAX_PENDING_TASKS = 2048
 # HTTP 请求体的最大字节数
 TRACKER_MAX_HTTP_BODY_SIZE = 65536
 
@@ -125,6 +135,20 @@ UDP_RATE_LIMIT_CONNECT_PER_SEC = 2
 UDP_RATE_LIMIT_BURST = 5
 UDP_RATE_MAX_PENDING_PER_IP = 10
 UDP_RATE_MAX_ENTRIES = 200000
+
+# ---- WebSocket tracker（WebTorrent/WebRTC peer 接入） ------------------------------
+# 是否启用 WebSocket tracker（挂载在 /announce 同一端口，通过 Upgrade 升级）
+TRACKER_ENABLE_WEBSOCKET = true
+# 单次 WS announce 最多接受的 offer 数（超出部分丢弃，参考实现上限 82）
+TRACKER_WS_MAX_OFFERS = 82
+# WS 并发连接数上限
+TRACKER_WS_MAX_CONNECTIONS = 5000
+# 单条 WS 文本消息的最大字节数
+TRACKER_WS_MAX_MESSAGE_SIZE = 65536
+# 每个 IP 的 WS 并发连接数上限（防止单 IP 占满连接池）
+TRACKER_WS_MAX_CONNECTIONS_PER_IP = 100
+# 浏览器 Origin 白名单（逗号分隔；留空表示不限制；非浏览器客户端可不带 Origin）
+TRACKER_WS_ALLOWED_ORIGINS = ""
 """
 
 
@@ -208,31 +232,6 @@ def _load_toml_config(path: str = "tracker.toml") -> dict[str, Any]:
 _toml_cfg = _load_toml_config()
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    # 环境变量优先，其次 TOML
-    raw = os.environ.get(name)
-    if raw is not None:
-        return raw.strip().lower() in ("1", "true", "yes", "on")
-    toml_val = _toml_cfg.get(name)
-    if toml_val is not None:
-        return bool(toml_val)
-    return default
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is not None:
-        try:
-            return int(raw)
-        except (ValueError, TypeError):
-            pass
-    toml_val = _toml_cfg.get(name)
-    if toml_val is not None:
-        try:
-            return int(toml_val)
-        except (ValueError, TypeError):
-            pass
-    return default
 
 
 def _env_int_any(names: tuple[str, ...], default: int) -> int:
@@ -320,6 +319,31 @@ MAX_PEERS_PER_TORRENT: int = _env_int_any(
 MAX_TORRENTS: int = _env_int_any(("TRACKER_MAX_TORRENTS", "MAX_TORRENTS"), 1_000_000)
 MAX_NUMWANT: int = _env_int_any(("TRACKER_MAX_NUMWANT", "MAX_NUMWANT"), 200)
 MAX_SCRAPE_HASHES: int = _env_int_any(("TRACKER_MAX_SCRAPE_HASHES",), 74)
+ENABLE_WEBSOCKET: bool = _env_bool_any(
+    ("TRACKER_ENABLE_WEBSOCKET", "ENABLE_WEBSOCKET"), True
+)
+WS_MAX_OFFERS: int = _env_int_any(
+    ("TRACKER_WS_MAX_OFFERS", "WS_MAX_OFFERS"), 82
+)
+WS_MAX_CONNECTIONS: int = _env_int_any(
+    ("TRACKER_WS_MAX_CONNECTIONS", "WS_MAX_CONNECTIONS"), 5000
+)
+WS_MAX_MESSAGE_SIZE: int = _env_int_any(
+    ("TRACKER_WS_MAX_MESSAGE_SIZE", "WS_MAX_MESSAGE_SIZE"), 65536
+)
+WS_MAX_CONNECTIONS_PER_IP: int = _env_int_any(
+    ("TRACKER_WS_MAX_CONNECTIONS_PER_IP", "WS_MAX_CONNECTIONS_PER_IP"), 100
+)
+WS_ALLOWED_ORIGINS: tuple[str, ...] = tuple(
+    part.strip()
+    for part in _env_str_any(
+        ("TRACKER_WS_ALLOWED_ORIGINS", "WS_ALLOWED_ORIGINS"), ""
+    ).split(",")
+    if part.strip()
+)
+# 空 swarm 且无元数据的种子条目的闲置保留（淘汰）配置
+COLD_TORRENT_TIMEOUT: int = _env_int_any(("TRACKER_COLD_TORRENT_TIMEOUT",), 86400)
+MAX_COLD_TORRENTS: int = _env_int_any(("TRACKER_MAX_COLD_TORRENTS",), 500_000)
 # 单 peer 传输量上限：取 SQLite INTEGER 上界（2^63-1），
 # 防止超大值污染统计或导致落库 OverflowError
 MAX_TRANSFER_VALUE: int = (1 << 63) - 1
@@ -331,6 +355,10 @@ ALLOW_PRIVATE_IP: bool = _env_bool_any(("TRACKER_ALLOW_PRIVATE_IP",), True)
 BEHIND_PROXY: bool = _env_bool_any(("TRACKER_BEHIND_PROXY",), False)
 # 是否信任 HTTP announce 的 ip 查询参数（默认关闭，防止伪造他人 IP 污染 swarm）
 ALLOW_IP_PARAM: bool = _env_bool_any(("TRACKER_ALLOW_IP_PARAM",), False)
+# 可信代理 CIDR 白名单（逗号分隔）；解析在 http_api 完成
+TRUSTED_PROXY_CIDRS: str = _env_str_any(("TRACKER_TRUSTED_PROXIES",), "127.0.0.1,::1")
+# 是否对 /metrics 端点启用 API Key 保护
+PROTECT_METRICS: bool = _env_bool_any(("TRACKER_PROTECT_METRICS",), False)
 
 # 防 info_hash 洪水：单 IP 新建种子的 Token Bucket（突发容量 + 每小时补充速率）
 NEW_HASH_BURST: int = _env_int_any(("TRACKER_NEW_HASH_BURST",), 20)
@@ -347,6 +375,8 @@ UDP_CONN_CLEANUP_INTERVAL: int = _env_int_any(
 MAX_UDP_CONNECTIONS: int = _env_int_any(
     ("TRACKER_MAX_UDP_CONNECTIONS", "MAX_UDP_CONNECTIONS"), 100_000
 )
+# UDP 处理任务（信号量外排队）的全局上限
+UDP_MAX_PENDING_TASKS: int = _env_int_any(("TRACKER_UDP_MAX_PENDING_TASKS",), 2048)
 
 MAX_UDP_PACKET_SIZE: int = _env_int_any(("TRACKER_MAX_UDP_PACKET_SIZE", "MAX_UDP_PACKET_SIZE"), 4096)
 MAX_HTTP_BODY_SIZE: int = _env_int_any(("TRACKER_MAX_HTTP_BODY_SIZE", "MAX_HTTP_BODY_SIZE"), 65536)
@@ -426,7 +456,14 @@ MAX_PEERS_PER_TORRENT = max(1, MAX_PEERS_PER_TORRENT)
 MAX_TORRENTS = max(1, MAX_TORRENTS)
 MAX_NUMWANT = max(1, MAX_NUMWANT)
 MAX_SCRAPE_HASHES = max(1, MAX_SCRAPE_HASHES)
+WS_MAX_OFFERS = max(1, WS_MAX_OFFERS)
+WS_MAX_CONNECTIONS = max(1, WS_MAX_CONNECTIONS)
+WS_MAX_MESSAGE_SIZE = max(256, WS_MAX_MESSAGE_SIZE)
+WS_MAX_CONNECTIONS_PER_IP = max(1, WS_MAX_CONNECTIONS_PER_IP)
 NEW_HASH_BURST = max(1, NEW_HASH_BURST)
+COLD_TORRENT_TIMEOUT = max(60, COLD_TORRENT_TIMEOUT)
+MAX_COLD_TORRENTS = max(1, MAX_COLD_TORRENTS)
+UDP_MAX_PENDING_TASKS = max(16, UDP_MAX_PENDING_TASKS)
 
 VALID_EVENTS: frozenset[str] = frozenset({"started", "completed", "stopped"})
 UDP_EVENT_MAP: dict[int, str | None] = {0: None, 1: "completed", 2: "started", 3: "stopped"}

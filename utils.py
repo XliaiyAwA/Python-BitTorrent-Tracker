@@ -44,6 +44,7 @@ for _c in range(256):
     elif 97 <= _c <= 102:
         _HEX_NIBBLE[_c] = _c - 87
 
+# 仅用于非安全场景（peer 洗牌/随机采样）；安全相关用途（token、连接 ID 等）须用 secrets
 rand = random.Random()
 
 # 日志节流：同一 key 的告警最多每 interval 秒输出一次，避免被高频事件刷屏

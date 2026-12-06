@@ -49,6 +49,9 @@ class Peer:
     # 单调时钟版本的 last_seen（仅运行时使用，不持久化）：
     # 过期判断用它，避免 NTP 校时跳变导致 peer 被提前/延迟剔除
     mono_seen: float = 0.0
+    # 接入通道："p2p"（HTTP/UDP 经典 peer，互见互通，默认值）或 "ws"
+    # （WebTorrent/WebRTC peer，仅与同通道 peer 互换 offer/answer，不持久化）
+    transport: str = "p2p"
 
     def to_dict(self) -> PeerDict:
         return {

@@ -182,3 +182,7 @@ tracker.toml
 
 # Test scratch directory
 .test_tmp/
+
+# 本机调试残留（低 IL 锁定，令牌删不掉）
+.tmp-pytest/
+tmp-py*/

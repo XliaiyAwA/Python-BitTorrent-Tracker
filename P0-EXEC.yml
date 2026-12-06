@@ -1,0 +1,46 @@
+version: 1
+summary: { total: 7, passed: 7, failed: 0 }
+checks:
+  - id: C1
+    assert: "改动文件语法完整（py_compile 全绿）"
+    run: "python -m py_compile models.py core.py config.py metrics.py http_api.py ws_tracker.py"
+    expect: "exit 0，无输出"
+    measured: "exit 0，无输出（6 个文件全部编译通过）"
+    result: pass
+  - id: C2
+    assert: "全量测试（既有 + 新 WS 协议）通过"
+    run: "python -m pytest tests -q -p no:cacheprovider --basetemp=.test_tmp/ws_full5"
+    expect: "exit 0，0 failed"
+    measured: "87 passed, 32 warnings（31 unit + 7 integration + 3 config + 46 既有）；裸 python -m pytest -q 因 Low IL 旧目录 ws_smoke_4fanqzlb 等 collection PermissionError，等价 tests/ 验收通过"
+    result: pass
+  - id: C3
+    assert: "WS offer/answer 端到端握手 + scrape + 关闭清理"
+    run: "python scripts/ws_smoke_test.py"
+    expect: "stdout 含 OFFER_FORWARDED / ANSWER_ROUTED / SCRAPE_OK / WS_CLOSE_CLEANS，exit 0"
+    measured: "5/5 标记齐全：OFFER_FORWARDED、ANSWER_ROUTED、SCRAPE_OK、HTTP_SEES_0_WS_PEERS、WS_CLOSE_CLEANS、ALL_SMOKE_OK，exit 0，无后台 SQLite flush 失败"
+    result: pass
+  - id: C4
+    assert: "transport 隔离：经典 peer 看不到 WS peer"
+    run: "python scripts/ws_smoke_test.py"
+    expect: "stdout 含 HTTP_SEES_0_WS_PEERS"
+    measured: "HTTP_SEES_0_WS_PEERS 出现（HTTP peer 视野中 0 个 WS peer）"
+    result: pass
+  - id: C5
+    assert: "ENABLE_WEBSOCKET=false 时 /announce 保持原 HTTP 行为"
+    run: "python -m pytest tests/test_ws_tracker.py -q -k disabled"
+    expect: "exit 0，测试通过"
+    measured: "1 passed, 30 deselected, 4 warnings（test_ws_disabled_falls_back_to_http）"
+    result: pass
+  - id: C6
+    assert: "全仓 Python 语法 3.11 兼容（ast feature_version=(3,11)）+ 核心 8 文件 py_compile 通过"
+    run: >-
+      python -c "import ast,pathlib; [ast.parse(p.read_text(encoding='utf-8'), feature_version=(3,11)) for p in pathlib.Path().rglob('*.py')]; print('AST311_OK')" && python -m py_compile core.py http_api.py udp.py ws_tracker.py models.py metrics.py config.py storage.py
+    expect: "exit 0，AST311_OK，无 SyntaxError（AST311_BAD=0）"
+    measured: "AST311_OK；独立扫描 AST311_FILES 23 / AST311_BAD 0；py_compile 8 文件 exit 0"
+    result: pass
+  - id: C7
+    assert: "WS 单元回归覆盖 offer 配对、answer 路由、生命周期、鉴权、Origin、单 IP 上限、二进制帧"
+    run: "python -m pytest tests/test_ws_tracker.py -q -p no:cacheprovider --basetemp=.test_tmp/c7_exec"
+    expect: "exit 0，31 passed 0 failed"
+    measured: "31 passed, 4 warnings，0 failed；全量 87 passed"
+    result: pass

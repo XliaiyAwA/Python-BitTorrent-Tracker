@@ -2,6 +2,7 @@
 """HTTP API：aiohttp 路由、速率限制、响应编码 helper。"""
 
 import asyncio
+import ipaddress
 import logging
 import socket
 import struct
@@ -20,13 +21,16 @@ from config import (
     BEHIND_PROXY,
     COMPACT4_STRUCT,
     COMPACT6_STRUCT,
+    ENABLE_WEBSOCKET,
     INTERVAL,
     MAX_HTTP_BODY_SIZE,
     MAX_NUMWANT,
     MAX_SCRAPE_HASHES,
     MIN_INTERVAL,
     PROTECT_ANNOUNCE,
+    PROTECT_METRICS,
     PROTECT_SCRAPE,
+    TRUSTED_PROXY_CIDRS,
     UDP_PORT,
     VALID_EVENTS,
 )
@@ -46,6 +50,7 @@ from utils import (
     normalize_ip,
     parse_query_string_raw,
 )
+from ws_tracker import WSRegistry, handle_ws_announce
 
 logger = logging.getLogger("tracker")
 
@@ -82,8 +87,39 @@ def _json_error(message: str, status: int = 400) -> web.Response:
     return _json_response({"error": message}, status=status)
 
 
+_TRUSTED_PROXY_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None = None
+
+
+def _is_trusted_proxy(ip: str) -> bool:
+    """判断直接对端是否命中可信代理白名单（仅命中时才信任转发头）。"""
+    global _TRUSTED_PROXY_NETWORKS
+    if _TRUSTED_PROXY_NETWORKS is None:
+        nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for cidr in TRUSTED_PROXY_CIDRS.split(","):
+            cidr = cidr.strip()
+            if not cidr:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(cidr, strict=False))
+            except ValueError:
+                logger.warning("忽略无效的可信代理 CIDR：%s", cidr)
+        _TRUSTED_PROXY_NETWORKS = tuple(nets)
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in net for net in _TRUSTED_PROXY_NETWORKS)
+
+
 def _get_client_ip(request: web.Request) -> str:
-    if BEHIND_PROXY:
+    transport = request.transport
+    peer_ip = "127.0.0.1"
+    if transport is not None:
+        peername = transport.get_extra_info("peername")
+        if peername:
+            peer_ip = normalize_ip(peername[0])
+    if BEHIND_PROXY and _is_trusted_proxy(peer_ip):
+        # 仅当直接对端命中可信代理白名单时才信任转发头。
         # 从右向左取第一个合法 IP：右侧条目由可信代理追加，最左侧最易被客户端伪造
         xff = request.headers.get("X-Forwarded-For", "")
         if xff:
@@ -94,12 +130,7 @@ def _get_client_ip(request: web.Request) -> str:
         real_ip = request.headers.get("X-Real-IP", "").strip()
         if real_ip and is_valid_ip(real_ip):
             return normalize_ip(real_ip)
-    transport = request.transport
-    if transport is not None:
-        peername = transport.get_extra_info("peername")
-        if peername:
-            return normalize_ip(peername[0])
-    return "127.0.0.1"
+    return peer_ip
 
 
 def _validate_hash(h: bytes | None, name: str) -> web.Response | None:
@@ -170,6 +201,33 @@ def _check_scrape_key(parsed_qs: dict[bytes, list[bytes]]) -> web.Response | Non
     return None
 
 
+def _is_websocket_upgrade(request: web.Request) -> bool:
+    """Upgrade 头允许逗号分隔的 token 列表（如 "websocket, h2c"）。"""
+    tokens = request.headers.get("Upgrade", "").split(",")
+    return "websocket" in {token.strip().lower() for token in tokens}
+
+
+def _ws_query_key(request: web.Request) -> bytes | None:
+    """从原始 query string 中取 key，避免依赖 aiohttp 的 query 解码行为。"""
+    try:
+        raw_qs = request.rel_url.raw_query_string.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    return get_first(parse_query_string_raw(raw_qs), "key")
+
+
+def _ws_scrape_error(request: web.Request) -> str | None:
+    """WS 握手后 scrape 帧的鉴权错误；None 表示允许。"""
+    if not API_KEY or not PROTECT_SCRAPE:
+        return None
+    key = _ws_query_key(request)
+    if key is None:
+        return "Missing key (private tracker)"
+    if not constant_time_compare(key, API_KEY.encode("utf-8")):
+        return "Invalid key (private tracker)"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # HTTP 速率限制
 # ---------------------------------------------------------------------------
@@ -202,15 +260,15 @@ class HttpRateLimiter:
             return True
         now = time.monotonic()
 
-        while len(self._table) >= self._max_entries:
-            self._table.popitem(last=False)
-
         entry = self._table.get(ip)
         if entry is None:
             entry = _HttpRateEntry(tokens=float(self._burst), last_update=now)
             self._table[ip] = entry
         else:
             self._table.move_to_end(ip)
+
+        while len(self._table) > self._max_entries:
+            self._table.popitem(last=False)
         elapsed = now - entry.last_update
         entry.tokens = min(float(self._burst), entry.tokens + elapsed * self._rps)
         entry.last_update = now
@@ -274,7 +332,25 @@ async def index(request: web.Request) -> web.Response:
 
 
 @routes.get("/announce")
-async def announce(request: web.Request) -> web.Response:
+async def announce(request: web.Request) -> web.StreamResponse:
+    # WebSocket tracker：WebTorrent/WebRTC 客户端经 Upgrade 升级进入独立通道，
+    # 并发量由 WS_MAX_CONNECTIONS 单独限流，不占用 HTTP 速率限制配额。
+    # 私有 tracker 的 announce 保护必须覆盖 WS 升级，否则可绕过 key 鉴权。
+    if ENABLE_WEBSOCKET and _is_websocket_upgrade(request):
+        if API_KEY and PROTECT_ANNOUNCE:
+            key = _ws_query_key(request)
+            if key is None or not constant_time_compare(
+                key, API_KEY.encode("utf-8")
+            ):
+                return web.Response(
+                    status=403, text="WebSocket announce requires a valid key"
+                )
+        return await handle_ws_announce(
+            request,
+            _get_client_ip(request),
+            scrape_error=_ws_scrape_error(request),
+        )
+
     client_ip = _get_client_ip(request)
     if not get_http_rate_limiter().check(client_ip):
         _get_metrics(request).inc_rate_limit()
@@ -470,6 +546,10 @@ async def scrape(request: web.Request) -> web.Response:
 
 @routes.get("/metrics")
 async def metrics_endpoint(request: web.Request) -> web.Response:
+    if PROTECT_METRICS:
+        auth = _check_api_key(request)
+        if auth:
+            return auth
     return web.Response(
         body=_get_metrics(request).render(),
         content_type="text/plain; version=0.0.4",
@@ -601,7 +681,11 @@ async def shutdown(request: web.Request) -> web.Response:
 # ---------------------------------------------------------------------------
 # 应用工厂（便于测试）
 # ---------------------------------------------------------------------------
-def create_app(tracker=None, metrics: MetricsCollector | None = None) -> web.Application:
+def create_app(
+    tracker=None,
+    metrics: MetricsCollector | None = None,
+    ws_registry: WSRegistry | None = None,
+) -> web.Application:
     from config import PORT
     app = web.Application(client_max_size=MAX_HTTP_BODY_SIZE)
     app.add_routes(routes)
@@ -614,4 +698,5 @@ def create_app(tracker=None, metrics: MetricsCollector | None = None) -> web.App
     app["tracker"] = tracker
     app["metrics"] = metrics if metrics is not None else MetricsCollector()
     app["http_port"] = PORT
+    app["ws_registry"] = ws_registry if ws_registry is not None else WSRegistry()
     return app

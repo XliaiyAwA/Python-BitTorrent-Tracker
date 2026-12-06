@@ -13,10 +13,12 @@ from typing import Any
 from config import (
     ALLOW_PRIVATE_IP,
     CLEANUP_INTERVAL,
+    COLD_TORRENT_TIMEOUT,
     DATA_FILE,
     DB_FILE,
     DB_FLUSH_BATCH,
     DB_FLUSH_INTERVAL,
+    MAX_COLD_TORRENTS,
     MAX_PEERS_PER_TORRENT,
     MAX_TORRENTS,
     MAX_TRANSFER_VALUE,
@@ -53,6 +55,9 @@ class Tracker:
         # 由 announce/stopped 增量维护，cleanup 移除过期 peer 时重算校准（自愈）。
         # 误差上界：最近一个 CLEANUP_INTERVAL 内过期但尚未清理的 peer。
         self._swarm_counts: dict[bytes, list[int]] = {}
+        # 追踪"空 swarm"条目开始闲置的时刻（monotonic 秒），用于冷种子淘汰。
+        # 键为 info_hash；恢复活跃时清除，cleanup_once 负责播种与淘汰。
+        self._idle_since: dict[bytes, float] = {}
         self._stop_event = asyncio.Event()
         # 防 info_hash 洪水：ip -> (tokens, last_monotonic)
         self._new_hash_table: OrderedDict[str, list[float]] = OrderedDict()
@@ -267,6 +272,16 @@ class Tracker:
         entry[0] -= 1.0
         return True
 
+    def _has_torrent_metadata(self, info_hash: bytes) -> bool:
+        """种子是否有"有意义"元数据（决定是否豁免冷淘汰）。"""
+        info = self.torrent_info.get(info_hash)
+        if info is None:
+            return False
+        return bool(
+            info.name or info.size or info.piece_length
+            or info.creation_date or info.comment or info.created_by
+        )
+
     async def cleanup_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -311,21 +326,38 @@ class Tracker:
                     self.store.queue_torrent(
                         info_hash, 0, 0, self.completed_count.get(info_hash, 0)
                     )
-            # 清理 orphaned torrent_info 和 completed_count（无活跃 peer 且无有意义元数据）
-            orphaned = [
-                ih
-                for ih in tuple(self.torrent_info.keys())
-                if ih not in self.torrents
-                and self.torrent_info[ih].name == ""
-                and self.torrent_info[ih].size == 0
-                and self.completed_count.get(ih, 0) == 0
-            ]
-            for ih in orphaned:
+            # 冷种子淘汰：释放"无活跃 peer 且无元数据"的遗留条目（修复无界内存增长）
+            now_mono = time.monotonic()
+            # 先清掉不再空闲的旧记录（已恢复活跃或已补上元数据）
+            for ih in tuple(self._idle_since.keys()):
+                if ih in self.torrents or self._has_torrent_metadata(ih):
+                    self._idle_since.pop(ih, None)
+            # 为所有空闲候选播种 idle 时刻
+            idle_keys: set[bytes] = set()
+            for ih in tuple(self.torrent_info.keys()):
+                if ih not in self.torrents and not self._has_torrent_metadata(ih):
+                    idle_keys.add(ih)
+            for ih in tuple(self.completed_count.keys()):
+                if ih not in self.torrents and not self._has_torrent_metadata(ih):
+                    idle_keys.add(ih)
+            for ih in idle_keys:
+                self._idle_since.setdefault(ih, now_mono)
+            # 淘汰：先处理容量溢出（最久未活动优先），再处理闲置超时
+            expired_ids: list[bytes] = []
+            if len(self._idle_since) > MAX_COLD_TORRENTS:
+                ordered = sorted(self._idle_since.items(), key=lambda kv: kv[1])
+                overflow = len(self._idle_since) - MAX_COLD_TORRENTS
+                expired_ids = [ih for ih, _ in ordered[:overflow]]
+            for ih, since in tuple(self._idle_since.items()):
+                if ih not in expired_ids and now_mono - since >= COLD_TORRENT_TIMEOUT:
+                    expired_ids.append(ih)
+            for ih in expired_ids:
                 self.torrent_info.pop(ih, None)
                 self.completed_count.pop(ih, None)
+                self._idle_since.pop(ih, None)
                 self.store.queue_del_torrent(ih)
-            if orphaned:
-                logger.debug("清理了 %d 个 orphaned 种子元数据条目", len(orphaned))
+            if expired_ids:
+                logger.debug("清理了 %d 个冷种子条目", len(expired_ids))
         logger.debug("清理完成，活跃种子数：%d", len(self.torrents))
 
     @staticmethod
@@ -485,6 +517,7 @@ class Tracker:
         left: int,
         event: str | None,
         numwant: int = 50,
+        transport: str = "p2p",
     ) -> tuple[dict[str, int], list[Peer], str | None]:
         """处理 announce 请求。"""
         # 输入校验：防止负值/超大值污染统计
@@ -529,9 +562,9 @@ class Tracker:
                 if old_peer is not None:
                     del peers[peer_id]
                     if old_peer.left == 0:
-                        counts[0] -= 1
+                        counts[0] = max(0, counts[0] - 1)
                     else:
-                        counts[1] -= 1
+                        counts[1] = max(0, counts[1] - 1)
                     self.store.queue_del_peer(info_hash, peer_id)
                 if peers:
                     seeders, leechers = counts
@@ -563,9 +596,9 @@ class Tracker:
                     for pid in expired:
                         p = peers.pop(pid)
                         if p.left == 0:
-                            counts[0] -= 1
+                            counts[0] = max(0, counts[0] - 1)
                         else:
-                            counts[1] -= 1
+                            counts[1] = max(0, counts[1] - 1)
                         self.store.queue_del_peer(info_hash, pid)
 
                 if old_peer is not None or len(peers) < MAX_PEERS_PER_TORRENT:
@@ -578,8 +611,10 @@ class Tracker:
                         downloaded=downloaded,
                         left=left,
                         mono_seen=now_mono,
+                        transport=transport,
                     )
                     peers[peer_id] = new_peer
+                    self._idle_since.pop(info_hash, None)
                     # 增量维护 seeders/leechers 计数器
                     old_is_seed = old_peer is not None and old_peer.left == 0
                     new_is_seed = left == 0
@@ -589,12 +624,17 @@ class Tracker:
                         else:
                             counts[1] += 1
                     elif old_is_seed and not new_is_seed:
-                        counts[0] -= 1
+                        counts[0] = max(0, counts[0] - 1)
                         counts[1] += 1
                     elif not old_is_seed and new_is_seed:
                         counts[0] += 1
-                        counts[1] -= 1
-                    self.store.queue_peer(info_hash, new_peer)
+                        counts[1] = max(0, counts[1] - 1)
+                    if transport != "ws":
+                        self.store.queue_peer(info_hash, new_peer)
+                    elif old_peer is not None and old_peer.transport != "ws":
+                        # 同一 (info_hash, peer_id) 从 p2p 变成 ws：删掉旧落库行，
+                        # 否则重启后会被当成经典 p2p peer 返回
+                        self.store.queue_del_peer(info_hash, peer_id)
                 else:
                     warn_throttled(
                         f"max_peers:{bytes_to_hex(info_hash)}",
@@ -618,11 +658,16 @@ class Tracker:
             return stats, [], None
 
         # 锁外过滤 + 采样：过期 peer 在此被跳过（实际删除交给定期清理）
+        # transport 隔离："ws"（WebTorrent/WebRTC）与 "p2p"（HTTP/UDP 经典）
+        # 的 peer 互不可见——经典客户端无法直连 WebRTC peer，反之亦然
         cutoff_mono = time.monotonic() - PEER_TIMEOUT
         candidates = [
             p
             for p in snapshot
-            if p.mono_seen >= cutoff_mono and p.port > 0 and p.peer_id != peer_id
+            if p.mono_seen >= cutoff_mono
+            and p.port > 0
+            and p.peer_id != peer_id
+            and p.transport == transport
         ]
         n = len(candidates)
         if numwant >= n:

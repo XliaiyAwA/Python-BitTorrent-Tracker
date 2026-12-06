@@ -15,22 +15,27 @@ class MetricsCollector:
         self._torrents = 0
         self._peers = 0
         self._udp_connections = 0
-        self._announce_total: dict[str, int] = {"http": 0, "udp": 0}
-        self._scrape_total: dict[str, int] = {"http": 0, "udp": 0}
-        self._announce_fail: dict[str, int] = {"http": 0, "udp": 0}
-        self._scrape_fail: dict[str, int] = {"http": 0, "udp": 0}
+        self._ws_connections = 0
+        self._announce_total: dict[str, int] = {"http": 0, "udp": 0, "ws": 0}
+        self._scrape_total: dict[str, int] = {"http": 0, "udp": 0, "ws": 0}
+        self._announce_fail: dict[str, int] = {"http": 0, "udp": 0, "ws": 0}
+        self._scrape_fail: dict[str, int] = {"http": 0, "udp": 0, "ws": 0}
         self._rate_limit_hits = 0
         self._request_duration_sum: dict[str, float] = {
             "http_announce": 0.0,
             "http_scrape": 0.0,
             "udp_announce": 0.0,
             "udp_scrape": 0.0,
+            "ws_announce": 0.0,
+            "ws_scrape": 0.0,
         }
         self._request_duration_count: dict[str, int] = {
             "http_announce": 0,
             "http_scrape": 0,
             "udp_announce": 0,
             "udp_scrape": 0,
+            "ws_announce": 0,
+            "ws_scrape": 0,
         }
         # SQLite 落库观测
         self._db_flush_total = 0
@@ -49,6 +54,9 @@ class MetricsCollector:
 
     def set_udp_connections(self, value: int) -> None:
         self._udp_connections = value
+
+    def set_ws_connections(self, value: int) -> None:
+        self._ws_connections = value
 
     def inc_udp_connect(self) -> None:
         """成功处理的 UDP connect 请求数。"""
@@ -93,6 +101,11 @@ class MetricsCollector:
                 "rate_limit_hits": self._rate_limit_hits,
                 "duration_sum": self._request_duration_sum,
                 "duration_count": self._request_duration_count,
+                "udp_connect_total": self._udp_connect_total,
+                "udp_errors": self._udp_errors,
+                "db_flush_total": self._db_flush_total,
+                "db_flush_errors": self._db_flush_errors,
+                "db_flush_seconds": self._db_flush_seconds,
             }
         )
 
@@ -102,12 +115,17 @@ class MetricsCollector:
             data = json_loads(raw)
             if not isinstance(data, dict):
                 return
-            for proto in ("http", "udp"):
+            for proto in ("http", "udp", "ws"):
                 self._announce_total[proto] = int(data.get("announce_total", {}).get(proto, 0))
                 self._scrape_total[proto] = int(data.get("scrape_total", {}).get(proto, 0))
                 self._announce_fail[proto] = int(data.get("announce_fail", {}).get(proto, 0))
                 self._scrape_fail[proto] = int(data.get("scrape_fail", {}).get(proto, 0))
             self._rate_limit_hits = int(data.get("rate_limit_hits", 0))
+            self._udp_connect_total = int(data.get("udp_connect_total", 0))
+            self._udp_errors = int(data.get("udp_errors", 0))
+            self._db_flush_total = int(data.get("db_flush_total", 0))
+            self._db_flush_errors = int(data.get("db_flush_errors", 0))
+            self._db_flush_seconds = float(data.get("db_flush_seconds", 0.0))
             for k, v in data.get("duration_sum", {}).items():
                 if k in self._request_duration_sum:
                     self._request_duration_sum[k] = float(v)
@@ -119,17 +137,21 @@ class MetricsCollector:
 
     def render(self) -> str:
         lines: list[str] = []
-        lines.append("# HELP tracker_torrents_total Number of active torrents")
-        lines.append("# TYPE tracker_torrents_total gauge")
-        lines.append(f"tracker_torrents_total {self._torrents}")
+        lines.append("# HELP tracker_torrents Number of active torrents")
+        lines.append("# TYPE tracker_torrents gauge")
+        lines.append(f"tracker_torrents {self._torrents}")
 
-        lines.append("# HELP tracker_peers_total Number of active peers")
-        lines.append("# TYPE tracker_peers_total gauge")
-        lines.append(f"tracker_peers_total {self._peers}")
+        lines.append("# HELP tracker_peers Number of active peers")
+        lines.append("# TYPE tracker_peers gauge")
+        lines.append(f"tracker_peers {self._peers}")
 
-        lines.append("# HELP tracker_udp_connections_total Number of active UDP connections")
-        lines.append("# TYPE tracker_udp_connections_total gauge")
-        lines.append(f"tracker_udp_connections_total {self._udp_connections}")
+        lines.append("# HELP tracker_udp_connections Number of active UDP connections")
+        lines.append("# TYPE tracker_udp_connections gauge")
+        lines.append(f"tracker_udp_connections {self._udp_connections}")
+
+        lines.append("# HELP tracker_ws_connections Number of active WebSocket tracker connections")
+        lines.append("# TYPE tracker_ws_connections gauge")
+        lines.append(f"tracker_ws_connections {self._ws_connections}")
 
         lines.append("# HELP tracker_udp_connect_requests_total Total successful UDP connect requests")
         lines.append("# TYPE tracker_udp_connect_requests_total counter")
@@ -142,7 +164,7 @@ class MetricsCollector:
         # HELP/TYPE 每个指标族只输出一次（Prometheus 文本格式要求）
         lines.append("# HELP tracker_announce_requests_total Total announce requests")
         lines.append("# TYPE tracker_announce_requests_total counter")
-        for protocol in ("http", "udp"):
+        for protocol in ("http", "udp", "ws"):
             lines.append(
                 f'tracker_announce_requests_total{{protocol="{protocol}"}} '
                 f"{self._announce_total.get(protocol, 0)}"
@@ -150,7 +172,7 @@ class MetricsCollector:
 
         lines.append("# HELP tracker_scrape_requests_total Total scrape requests")
         lines.append("# TYPE tracker_scrape_requests_total counter")
-        for protocol in ("http", "udp"):
+        for protocol in ("http", "udp", "ws"):
             lines.append(
                 f'tracker_scrape_requests_total{{protocol="{protocol}"}} '
                 f"{self._scrape_total.get(protocol, 0)}"
@@ -158,7 +180,7 @@ class MetricsCollector:
 
         lines.append("# HELP tracker_announce_failures_total Total failed announce requests")
         lines.append("# TYPE tracker_announce_failures_total counter")
-        for protocol in ("http", "udp"):
+        for protocol in ("http", "udp", "ws"):
             lines.append(
                 f'tracker_announce_failures_total{{protocol="{protocol}"}} '
                 f"{self._announce_fail.get(protocol, 0)}"
@@ -166,7 +188,7 @@ class MetricsCollector:
 
         lines.append("# HELP tracker_scrape_failures_total Total failed scrape requests")
         lines.append("# TYPE tracker_scrape_failures_total counter")
-        for protocol in ("http", "udp"):
+        for protocol in ("http", "udp", "ws"):
             lines.append(
                 f'tracker_scrape_failures_total{{protocol="{protocol}"}} '
                 f"{self._scrape_fail.get(protocol, 0)}"

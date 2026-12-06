@@ -36,6 +36,7 @@ from config import (
     UDP_CONNECTION_TIMEOUT,
     UDP_ERROR_HEADER,
     UDP_EVENT_MAP,
+    UDP_MAX_PENDING_TASKS,
     UDP_MTU,
     UDP_PROTOCOL_ID,
     UDP_RATE_LIMIT_BURST,
@@ -209,6 +210,10 @@ class UdpTrackerProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[Any, ...]) -> None:
         if len(data) > MAX_UDP_PACKET_SIZE:
+            self._metrics.inc_udp_error()
+            return
+
+        if len(self._tasks) >= UDP_MAX_PENDING_TASKS:
             self._metrics.inc_udp_error()
             return
 
