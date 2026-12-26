@@ -116,9 +116,12 @@ class SQLiteStore:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         self._conn: sqlite3.Connection | None = None
+        self._read_conn: sqlite3.Connection | None = None
         # 串行化所有 sqlite3 调用（连接以 check_same_thread=False 创建，
         # 实际只在本锁保护下被 to_thread 工作线程依次使用）
         self._write_lock = threading.Lock()
+        # 串行化只读统计连接（独立于写连接，避免 /stats 占用写锁）
+        self._read_lock = threading.Lock()
         # 串行化 flush 流程，保证批次按产生顺序落库
         self._flush_seq_lock = asyncio.Lock()
         # pending 结构仅在事件循环线程内访问/修改
@@ -136,6 +139,7 @@ class SQLiteStore:
     # -- 事件循环侧：变更入队（同 key 后写覆盖，天然合并高频更新） -----------
 
     def queue_peer(self, info_hash: bytes, peer: Peer) -> None:
+        self._pend_del_torrents.discard(info_hash)
         self._pend_peers[(info_hash, peer.peer_id)] = peer
         self._dirty = True
 
@@ -144,10 +148,12 @@ class SQLiteStore:
         self._dirty = True
 
     def queue_torrent(self, info_hash: bytes, seeders: int, leechers: int, completed: int) -> None:
+        self._pend_del_torrents.discard(info_hash)
         self._pend_torrents[info_hash] = (seeders, leechers, completed)
         self._dirty = True
 
     def queue_meta(self, info: TorrentInfo) -> None:
+        self._pend_del_torrents.discard(info.info_hash)
         self._pend_meta[info.info_hash] = (
             info.name,
             info.size,
@@ -248,6 +254,17 @@ class SQLiteStore:
         self._conn = conn
         return conn
 
+    def _ensure_read_conn(self) -> sqlite3.Connection:
+        if self._read_conn is not None:
+            return self._read_conn
+        conn = sqlite3.connect(
+            self.db_path, isolation_level=None, check_same_thread=False, timeout=5.0
+        )
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        self._read_conn = conn
+        return conn
+
     def _flush_batch_sync(self, batch, metrics_snapshot: bytes | None) -> int:
         with self._write_lock:
             conn = self._ensure_conn()
@@ -345,8 +362,8 @@ class SQLiteStore:
         return torrent_rows, peer_rows
 
     def query_all_stats_sync(self, cutoff: float) -> list:
-        with self._write_lock:
-            conn = self._ensure_conn()
+        with self._read_lock:
+            conn = self._ensure_read_conn()
             return conn.execute(_ALL_STATS_SQL, (cutoff, cutoff, cutoff)).fetchall()
 
     def insert_stats_history_sync(
@@ -381,6 +398,10 @@ class SQLiteStore:
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error as exc:
                 logger.warning("WAL checkpoint 失败：%s", exc)
+            try:
+                self._conn.execute("PRAGMA optimize")
+            except sqlite3.Error as exc:
+                logger.debug("PRAGMA optimize 失败：%s", exc)
 
     def close_sync(self) -> None:
         with self._write_lock:
@@ -391,3 +412,10 @@ class SQLiteStore:
                     pass
                 self._conn.close()
                 self._conn = None
+        with self._read_lock:
+            if self._read_conn is not None:
+                try:
+                    self._read_conn.close()
+                except sqlite3.Error:
+                    pass
+                self._read_conn = None

@@ -1,6 +1,6 @@
 # Python-BitTorrent-Tracker
 
-一个高性能、内存型的 BitTorrent Tracker 服务端，同时支持 HTTP 和 UDP 协议，严格遵循 BitTorrent 协议规范。支持 TOML 配置文件 + 环境变量双重配置方式，使用 SQLite 作为持久化存储（Write-Behind 异步批量落库），兼容旧版 JSON 状态文件自动迁移。
+一个高性能、内存型的 BitTorrent Tracker 服务端，同时支持 HTTP 和 UDP 协议，严格遵循 BitTorrent 协议规范。支持 TOML 配置文件 + 环境变量双重配置方式，使用 SQLite 作为持久化存储（Write-Behind 异步批量落库）
 
 ## 目录
 
@@ -69,7 +69,9 @@
 - [协议兼容性](#协议兼容性)
   - [BEP 3 兼容细节](#bep-3-兼容细节)
   - [BEP 15 兼容细节](#bep-15-兼容细节)
+  - [WebSocket tracker（WebTorrent）](#websocket-trackerwebtorrent)
 - [注意事项](#注意事项)
+- [开发与测试](#开发与测试)
 
 ## 项目结构
 
@@ -86,9 +88,12 @@
 | `core.py` | Tracker 核心（announce / scrape / 清理 / 快照） |
 | `http_api.py` | HTTP 路由、HTTP 速率限制、响应编码、应用工厂 |
 | `udp.py` | UDP Tracker 协议（BEP 15）与双栈 Socket 启动 |
+| `ws_tracker.py` | WebSocket tracker（WebTorrent/WebRTC offer/answer 中继、断连清理） |
 | `runtime.py` | 信号处理、后台循环、主入口 |
 | `add_torrent_info.py` | 独立辅助工具：解析 `.torrent` 并上报元数据（非服务运行所需） |
 | `requirements.txt` | 依赖清单 |
+| `requirements-dev.txt` | 开发/测试依赖清单 |
+| `tests/` | pytest 测试套件（覆盖工具函数、bencode、指标、限流、存储、announce、UDP） |
 
 模块间为普通同目录导入，`tracker.py` 启动时会把自身所在目录加入 `sys.path`，因此**在任意工作目录下都能运行**。
 
@@ -342,6 +347,9 @@ CLEANUP_INTERVAL=120
 # 容量限制
 MAX_PEERS_PER_TORRENT=1000
 MAX_TORRENTS=1000000
+# 冷种子淘汰（无 peer 且无元数据的条目）
+TRACKER_COLD_TORRENT_TIMEOUT=86400
+TRACKER_MAX_COLD_TORRENTS=500000
 
 # 安全配置 - 请修改为自己的密钥
 TRACKER_API_KEY=your-very-secret-api-key-here
@@ -350,6 +358,10 @@ TRACKER_PROTECT_SCRAPE=false
 TRACKER_ALLOW_PRIVATE_IP=false
 # 仅在使用反向代理（如 Nginx）时设为 true；独立部署时设为 false，否则可被伪造 X-Forwarded-For 头欺骗
 TRACKER_BEHIND_PROXY=false
+# 可信反向代理来源 IP/CIDR（逗号分隔），仅在 BEHIND_PROXY=true 时信任其转发的 XFF/X-Real-IP
+TRACKER_TRUSTED_PROXIES=127.0.0.1,::1
+# 设为 true 后 /metrics 端点需要 X-API-Key 认证
+TRACKER_PROTECT_METRICS=false
 
 # UDP 配置
 UDP_CONNECTION_TIMEOUT=120
@@ -360,6 +372,8 @@ UDP_RATE_LIMIT_ENABLED=true
 UDP_RATE_LIMIT_PACKET_PER_SEC=20
 UDP_RATE_LIMIT_CONNECT_PER_SEC=2
 UDP_RATE_LIMIT_BURST=5
+# 全局并发 UDP 处理任务上限
+TRACKER_UDP_MAX_PENDING_TASKS=2048
 
 # HTTP 速率限制
 HTTP_RATE_LIMIT_ENABLED=true
@@ -476,7 +490,9 @@ ENV PYTHONUNBUFFERED=1 \
     TRACKER_DB_FILE=/data/tracker_state.db \
     LOG_LEVEL=INFO \
     TRACKER_ALLOW_PRIVATE_IP=false \
-    TRACKER_BEHIND_PROXY=false
+    TRACKER_BEHIND_PROXY=false \
+    TRACKER_TRUSTED_PROXIES=127.0.0.1,::1 \
+    TRACKER_PROTECT_METRICS=false
 
 # 暴露端口（TCP 和 UDP）
 EXPOSE 6969/tcp
@@ -641,6 +657,8 @@ BitTorrent 客户端对 HTTPS Tracker 的支持并不统一，**建议 announce 
 
 配置反向代理后，需要设置环境变量 `TRACKER_BEHIND_PROXY=true`，否则服务端获取到的是 Nginx 的 IP 而不是真实客户端 IP。
 
+同时需要把 Nginx 的来源 IP 加入 `TRACKER_TRUSTED_PROXIES`（默认 `127.0.0.1,::1`）。若 Nginx 与 Tracker 部署在同一台机器（本地回环），默认值即可；若 Nginx 在其他机器，需将其 IP/CIDR 加入白名单，否则 Tracker 会忽略 `X-Forwarded-For` / `X-Real-IP` 头、直接使用 Nginx 的 IP。
+
 ---
 
 ## 配置详解
@@ -661,6 +679,12 @@ BitTorrent 客户端对 HTTPS Tracker 的支持并不统一，**建议 announce 
 
 如果三处都不存在，程序会**自动生成**一份带完整注释的默认 `tracker.toml`，
 按上述顺序在第一个可写位置写入。
+
+> 本轮起默认模板包含 `TRACKER_ENABLE_WEBSOCKET`、`TRACKER_WS_MAX_OFFERS`、
+> `TRACKER_WS_MAX_CONNECTIONS`、`TRACKER_WS_MAX_MESSAGE_SIZE`、
+> `TRACKER_WS_MAX_CONNECTIONS_PER_IP`、`TRACKER_WS_ALLOWED_ORIGINS` 六个 WebSocket 键。
+> 已存在的旧 `tracker.toml` 不会被自动改写（避免覆盖用户配置）；升级后请删除旧文件让程序
+> 重新生成，或手动补上这些键，否则 WS 相关配置将使用代码内默认值。
 
 ```toml
 # tracker.toml
@@ -724,6 +748,8 @@ Tracker 使用 SQLite 作为主存储（WAL 模式，Write-Behind 异步批量�
 | `TRACKER_MAX_UDP_PACKET_SIZE` / `MAX_UDP_PACKET_SIZE` | `4096` | UDP 单个数据包最大字节数，超过此大小的包直接丢弃 |
 | `TRACKER_MAX_HTTP_BODY_SIZE` / `MAX_HTTP_BODY_SIZE` | `65536` | HTTP 请求体最大字节数（64KB），用于 `/add_torrent_info` 等 POST 接口 |
 | `TRACKER_MAX_SCRAPE_HASHES` | `74` | 单次 scrape 请求最多查询的 info_hash 数量 |
+| `TRACKER_COLD_TORRENT_TIMEOUT` | `86400` | 无 peer 且无元数据的冷种子条目保留时间（秒），超过后自动清理。最小 60 秒 |
+| `TRACKER_MAX_COLD_TORRENTS` | `500000` | 无 peer 且无元数据的冷种子条目最大数量，超过后优先淘汰最久未活跃条目。最小 1 |
 
 ### 防 info_hash 洪水配置
 
@@ -743,7 +769,9 @@ Tracker 使用 SQLite 作为主存储（WAL 模式，Write-Behind 异步批量�
 | `TRACKER_PROTECT_ANNOUNCE` | `false` | 是否对 announce 端点启用密钥保护（即私有 Tracker 模式） |
 | `TRACKER_PROTECT_SCRAPE` | `false` | 是否对 scrape 端点启用密钥保护 |
 | `TRACKER_ALLOW_PRIVATE_IP` | `true` | 是否接受来自私有 IP 地址（如 192.168.x.x、10.x.x.x、127.0.0.1 等）的 announce。公网部署建议设为 `false` |
-| `TRACKER_BEHIND_PROXY` | `false` | 是否部署在反向代理之后。设为 `true` 时会从 `X-Forwarded-For` 或 `X-Real-IP` 头获取真实客户端 IP |
+| `TRACKER_BEHIND_PROXY` | `false` | 是否部署在反向代理之后。设为 `true` 后，仅当直连来源 IP 命中 `TRACKER_TRUSTED_PROXIES` 白名单时才信任 `X-Forwarded-For` / `X-Real-IP` 头，否则使用 socket 直连 IP，防止伪造 |
+| `TRACKER_TRUSTED_PROXIES` | `127.0.0.1,::1` | 可信反向代理来源 IP/CIDR 列表（逗号分隔），仅在 `TRACKER_BEHIND_PROXY=true` 时生效 |
+| `TRACKER_PROTECT_METRICS` | `false` | 是否对 `/metrics` 端点启用 API Key 认证。设为 `true` 后需携带 `X-API-Key` 请求头访问 |
 | `TRACKER_ALLOW_IP_PARAM` | `false` | 是否信任 HTTP announce 的 `ip` 查询参数。默认关闭以防止伪造 IP 污染 swarm |
 
 ### UDP 协议配置
@@ -765,6 +793,7 @@ Tracker 内置双 Token Bucket 速率限制机制，基于源 IP 地址进行流
 | `UDP_RATE_LIMIT_BURST` | `5` | 突发流量允许的最大包数（burst 容量） |
 | `UDP_RATE_MAX_PENDING_PER_IP` | `10` | 每个 IP 最大并发处理任务数，防止慢客户端耗尽资源 |
 | `UDP_RATE_MAX_ENTRIES` | `200000` | 速率限制表最大条目数，超过时自动淘汰最旧条目，防止内存溢出 |
+| `TRACKER_UDP_MAX_PENDING_TASKS` | `2048` | 全局最大并发 UDP 处理任务数，超过后直接丢弃新数据包，防止伪造多源 IP 造成任务无限堆积。最小 16 |
 
 ### HTTP 速率限制配置
 
@@ -776,6 +805,23 @@ HTTP 层面同样内置 Token Bucket 速率限制，对 `/announce` 和 `/scrape
 | `HTTP_RATE_LIMIT_RPS` | `20` | 每个 IP 每秒允许的最大 HTTP 请求数 |
 | `HTTP_RATE_LIMIT_BURST` | `50` | 突发流量允许的最大请求数（burst 容量） |
 | `HTTP_RATE_LIMIT_MAX_ENTRIES` | `200000` | 速率限制表最大条目数，超过时自动淘汰最旧条目 |
+
+### WebSocket tracker 配置
+
+WS tracker（WebTorrent）挂载在 `/announce` 同一端口，通过 HTTP Upgrade 升级，无需额外监听端口。
+
+| 环境变量 | 默认值 | 说明 |
+|---------|--------|------|
+| `TRACKER_ENABLE_WEBSOCKET` | `true` | 是否启用 WS tracker；关闭后带 Upgrade 头的请求按普通 HTTP announce 处理 |
+| `TRACKER_WS_MAX_OFFERS` | `82` | 单次 WS announce 最多接受的 offer 数（参考实现上限 82） |
+| `TRACKER_WS_MAX_CONNECTIONS` | `5000` | WS 全局并发连接数上限，超限的新连接返回 503 |
+| `TRACKER_WS_MAX_MESSAGE_SIZE` | `65536` | 单条 WS 文本消息的最大字节数 |
+| `TRACKER_WS_MAX_CONNECTIONS_PER_IP` | `100` | 单个 IP 的 WS 并发连接上限，超限的新连接返回 503；同一 socket 注册多个 info_hash 仍只占一个名额 |
+| `TRACKER_WS_ALLOWED_ORIGINS` | 空 | 浏览器 Origin 白名单，逗号分隔（如 `https://example.com`）；留空表示不限制 |
+
+> WS 升级同样受 `TRACKER_PROTECT_ANNOUNCE` / `TRACKER_PROTECT_SCRAPE` 约束：启用保护时，客户端必须在 `ws://.../announce?key=...` 的 query string 中携带 key。announce 缺 key 会在握手阶段返回 403；scrape 缺 key 则在 WS 内回 `{"failure reason": ...}` 帧，连接保持。
+>
+> Origin 白名单只校验浏览器发送的 `Origin` 头；非浏览器客户端可以不带 Origin，因此私有 Tracker 建议同时启用 `TRACKER_PROTECT_ANNOUNCE`。单 IP 上限默认 100，NAT/校园网等共享出口场景请按用户规模调整。生产环境建议由反向代理终止 TLS，对外暴露 `wss://`。
 
 ### 布尔值说明
 
@@ -821,18 +867,21 @@ HTTP 层面同样内置 Token Bucket 速率限制，对 `/announce` 和 `/scrape
 ```
 
 #### `GET /metrics`
-Prometheus 格式指标端点，返回当前 Tracker 的运行指标，可直接接入 Prometheus 或兼容的监控系统。
+Prometheus 格式指标端点，返回当前 Tracker 的运行指标，可直接接入 Prometheus 或兼容的监控系统。默认无需认证；设置 `TRACKER_PROTECT_METRICS=true` 后需携带 `X-API-Key` 请求头访问。
 
 **返回的指标包括：**
-- `tracker_torrents_total`（gauge）：活跃种子总数
-- `tracker_peers_total`（gauge）：活跃 peer 总数
-- `tracker_udp_connections_total`（gauge）：当前 UDP 连接数
+- `tracker_torrents`（gauge）：活跃种子总数
+- `tracker_peers`（gauge）：活跃 peer 总数
+- `tracker_udp_connections`（gauge）：当前 UDP 连接数
+- `tracker_db_pending_ops`（gauge）：等待 SQLite 落库的变更数
 - `tracker_announce_requests_total`（counter，按 protocol=http/udp）：announce 请求总数
 - `tracker_scrape_requests_total`（counter，按 protocol=http/udp）：scrape 请求总数
 - `tracker_announce_failures_total`（counter，按 protocol=http/udp）：announce 失败次数
 - `tracker_scrape_failures_total`（counter，按 protocol=http/udp）：scrape 失败次数
+- `tracker_udp_connect_requests_total`（counter）：UDP connect 成功请求总数
+- `tracker_udp_errors_total`（counter）：UDP 协议错误总数
 - `tracker_rate_limit_hits_total`（counter）：速率限制命中次数
-- `tracker_request_duration_seconds_total`（counter，按 endpoint）：请求耗时累计
+- `tracker_request_duration_seconds_sum`（counter，按 endpoint）：请求耗时累计
 - `tracker_request_duration_seconds_count`（counter，按 endpoint）：请求计数
 - `tracker_db_flush_total`（counter）：SQLite 落库操作总次数
 - `tracker_db_flush_errors_total`（counter）：SQLite 落库失败总次数
@@ -984,6 +1033,28 @@ UDP 模式下的 key 是 4 字节整数，服务端按以下优先级从 `TRACKE
 - 连接 ID 使用 `secrets.randbits(64)` 加密安全生成，有效期 2 分钟，不刷新过期时间，防止连接劫持
 - `numwant=-1` 正确映射到 `MAX_NUMWANT`
 
+### WebSocket tracker（WebTorrent）
+
+Tracker 在同一端口为 `/announce` 提供 WebSocket 升级（`Upgrade: websocket`），实现 WebTorrent 的 WS tracker 协议，可与 webtorrent 等兼容客户端互通：
+
+- 客户端通过 WebSocket 连接 `/announce`，仅以 JSON 文本帧交互（`action: announce` / `scrape`）；二进制帧以 1003（Unsupported Data）关闭
+- WebRTC offer/answer 由 Tracker 在同一 swarm 的 WS peer 之间中继，完成浏览器 P2P 连接建立
+- WS peer 与经典 HTTP/UDP peer 相互隔离：双方各自的 swarm 视图中看不到对方（`transport` 通道隔离）
+- 连接断开或同连接更换 `peer_id` 时，自动向所有已注册 swarm 发送 `stopped`，避免僵尸 peer；若同一 `peer_id` 已被新连接接管，旧连接的清理不会误删新连接
+- offer 采用“一 peer 一 offer”配对：第 i 个有效 offer 只转发给第 i 个候选 peer，绝不向同一 peer 广播多个 offer；超过候选 peer 数或 `TRACKER_WS_MAX_OFFERS` 的 offer 丢弃
+- answer 型 announce 只按 `to_peer_id` 路由给目标 peer，不回发响应；目标已断开时静默丢弃并清理注册表
+- 非法 JSON、非法 `info_hash` / `peer_id` / `to_peer_id` 回 `{"failure reason": ...}` 帧，连接不断开
+- WS peer 仅存在于内存和连接生命周期内，不写入 SQLite peer 表；服务重启后由客户端重新 announce
+- 连接数超过 `TRACKER_WS_MAX_CONNECTIONS` 或单 IP 超过 `TRACKER_WS_MAX_CONNECTIONS_PER_IP` 时，新握手在升级前返回 503；同一 socket 注册多个 info_hash 只占一个连接名额
+- 配置 `TRACKER_WS_ALLOWED_ORIGINS` 后，浏览器带 Origin 且不在白名单内时握手返回 403；未带 Origin 的非浏览器客户端放行，建议配合 `TRACKER_PROTECT_ANNOUNCE` 使用
+- 可观测性：`/metrics` 新增 `tracker_ws_connections` gauge，以及 `ws` 协议的 announce/scrape 计数与耗时
+
+客户端接入示例（webtorrent 生态）：
+
+```js
+const client = new WebTorrent({ tracker: { announce: ["ws://tracker.example.com:6969/announce"] } })
+```
+
 ---
 
 ## 注意事项
@@ -1010,4 +1081,26 @@ UDP 模式下的 key 是 4 字节整数，服务端按以下优先级从 `TRACKE
 
 11. **种子数量上限**：默认 `MAX_TORRENTS=1000000`，达到上限后新的 info_hash 的 announce 请求会返回空结果（不会崩溃），日志中会记录警告。
 
-12. **种子元数据清理**：Tracker 会自动清理无活跃 peer、无名称、无大小、无完成计数的孤儿种子元数据条目，防止内存中积累无用数据。
+12. **冷种子淘汰**：Tracker 会自动清理“无活跃 peer 且无元数据”（`name`、`size` 等均为空）的种子条目——超过 `TRACKER_COLD_TORRENT_TIMEOUT`（默认 86400 秒）或数量超过 `TRACKER_MAX_COLD_TORRENTS`（默认 500000）时淘汰，防止内存中积累无用条目。带元数据的种子条目不会被清理。
+
+---
+
+## 测试
+
+项目附带 pytest 测试套件（`tests/` 目录），覆盖工具函数、bencode 编解码、指标收集、速率限制、SQLite 持久层、announce 流程与 UDP 协议。测试均为隔离运行：SQLite 使用临时数据库文件、UDP 协议使用内存传输，不依赖真实端口或外部服务。
+
+### 安装测试依赖
+
+```bash
+pip install -r requirements-dev.txt
+```
+
+> `requirements-dev.txt` 通过 `-r requirements.txt` 引入运行时依赖，并额外声明 `pytest`，一条命令即可完成安装。
+
+### 运行测试
+
+```bash
+python -m pytest tests/ -q
+```
+
+代码面向 Python 3.11 编写（不使用 3.12+ 专属语法），测试套件在 3.11 及以上版本均可运行。

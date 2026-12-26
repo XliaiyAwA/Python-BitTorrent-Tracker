@@ -36,6 +36,7 @@ from config import (
     UDP_CONNECTION_TIMEOUT,
     UDP_ERROR_HEADER,
     UDP_EVENT_MAP,
+    UDP_MAX_PENDING_TASKS,
     UDP_MTU,
     UDP_PROTOCOL_ID,
     UDP_RATE_LIMIT_BURST,
@@ -209,6 +210,10 @@ class UdpTrackerProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[Any, ...]) -> None:
         if len(data) > MAX_UDP_PACKET_SIZE:
+            self._metrics.inc_udp_error()
+            return
+
+        if len(self._tasks) >= UDP_MAX_PENDING_TASKS:
             self._metrics.inc_udp_error()
             return
 
@@ -445,11 +450,11 @@ class UdpTrackerProtocol(asyncio.DatagramProtocol):
                 addr[1],
             )
 
-        # numwant 为 signed int32：-1（0xFFFFFFFF）表示使用默认值 MAX_NUMWANT
-        if numwant < 0:
-            numwant += 0x100000000
-        if numwant == 0xFFFFFFFF or numwant > MAX_NUMWANT:
+        # 与 HTTP 一致，只有 -1 表示使用默认数量。
+        if numwant == -1:
             numwant = MAX_NUMWANT
+        else:
+            numwant = min(max(numwant, 0), MAX_NUMWANT)
 
         start = time.monotonic()
         stats, peers, failure = await self._get_tracker().announce(
